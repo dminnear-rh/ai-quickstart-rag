@@ -7,19 +7,16 @@ pgvector:
     create: false
 
 configure-pipeline:
+  notebook:
+    create: false
+
   secret:
     create: false
-  minio:
-    secret:
-      create: false
 
-  sampleFileUpload:
-    enabled: true
-    bucket: documents
-    urls:
-    - https://raw.githubusercontent.com/rh-ai-quickstart/RAG/refs/heads/main/notebooks/Zippity_Zoo_Grand_Invention.pdf
-    - https://raw.githubusercontent.com/rh-ai-quickstart/RAG/refs/heads/main/notebooks/Zippity_Zoo_and_the_Town_of_Tumble_Town.pdf
-    - https://raw.githubusercontent.com/rh-ai-quickstart/RAG/refs/heads/main/notebooks/Zippity_Zoo_and_the_Town_of_Whispering_Willows.pdf
+  pipelineStorage:
+    externalStorage:
+      # Reuse the bucket created by the upstream sample document upload job.
+      bucket: documents
 
 # Ingestion Pipeline Configuration
 ingestion-pipeline:

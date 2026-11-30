@@ -56,7 +56,7 @@ clusterGroup:
       chartVersion: main
       path: deploy/helm/rag
       extraValueFiles:
-        - /overrides/rag-quickstart.yaml
+        - /variants/prod/overrides/rag-quickstart.yaml
       ignoreDifferences:
         - group: datasciencepipelinesapplications.opendatahub.io
           kind: DataSciencePipelinesApplication
@@ -73,3 +73,7 @@ clusterGroup:
           jsonPointers:
             - /spec/host
             - /spec/alternateBackends
+        - group: serving.kserve.io
+          kind: InferenceService
+          jsonPointers:
+            - /metadata/annotations/serving.kserve.io~1deploymentMode

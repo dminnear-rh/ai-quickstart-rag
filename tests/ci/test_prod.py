@@ -1,0 +1,217 @@
+import logging
+import re
+from pathlib import Path
+from time import monotonic
+
+import pytest
+import requests
+from ocp_resources.route import Route
+from playwright.sync_api import expect, sync_playwright
+from validatedpatterns_tests.interop import components, subscription
+
+
+def _route_url(openshift_dyn_client, namespace, name):
+    routes = [
+        route
+        for route in Route.get(
+            dyn_client=openshift_dyn_client, namespace=namespace, name=name
+        )
+    ]
+
+    assert (
+        len(routes) == 1
+    ), f"Expected to find the route '{name}' in the namespace '{namespace}'"
+
+    spec = routes[0].instance.spec
+    scheme = "https" if getattr(spec, "tls", None) else "http"
+    return f"{scheme}://{spec.host}"
+
+
+@pytest.mark.parametrize(
+    "openshift_dyn_client",
+    ["VP_HUBCONFIG"],
+    indirect=True,
+)
+def test_subscription_status(openshift_dyn_client):
+    expected_subs = {
+        "openshift-gitops-operator": ["openshift-gitops-operator"],
+    }
+
+    subscription.assert_subscription_status(openshift_dyn_client, expected_subs)
+
+
+@pytest.mark.parametrize(
+    "openshift_dyn_client",
+    ["VP_HUBCONFIG"],
+    indirect=True,
+)
+def test_site_reachable_hub(openshift_dyn_client):
+    components.assert_site_reachable(openshift_dyn_client)
+
+
+@pytest.mark.parametrize(
+    "openshift_dyn_client",
+    ["VP_HUBCONFIG"],
+    indirect=True,
+)
+def test_argocd_reachable(openshift_dyn_client):
+    components.assert_argocd_reachable(openshift_dyn_client)
+
+
+@pytest.mark.parametrize(
+    "openshift_dyn_client",
+    ["VP_HUBCONFIG"],
+    indirect=True,
+)
+def test_pod_status(openshift_dyn_client):
+    projects = [
+        "patterns-operator",
+        "vp-gitops",
+        "vault",
+        "external-secrets",
+        "ai-quickstart-rag",
+    ]
+    components.assert_pod_status(openshift_dyn_client, projects, skip_check=[])
+
+
+@pytest.mark.parametrize(
+    "openshift_dyn_client",
+    ["VP_HUBCONFIG"],
+    indirect=True,
+)
+def test_llm_ui(openshift_dyn_client):
+    url = _route_url(openshift_dyn_client, "ai-quickstart-rag", "rag-quickstart")
+
+    response = requests.get(url, verify=False, timeout=60)
+    assert (
+        response.status_code == 200
+    ), f"Expected a 200 from the rag-quickstart route '{url}' but got {response.status_code}"
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(ignore_https_errors=True)
+            try:
+                context.set_default_timeout(60_000)
+                page = context.new_page()
+                try:
+                    _check_rag_ui(page, url)
+                except Exception:
+                    results = Path(__file__).resolve().parent / ".results"
+                    results.mkdir(parents=True, exist_ok=True)
+                    # Diagnostics must not replace the original test failure.
+                    for name, capture in (
+                        (
+                            "screenshot",
+                            lambda: page.screenshot(
+                                path=str(results / "rag-ui-failure.png"),
+                                timeout=10_000,
+                            ),
+                        ),
+                        (
+                            "HTML",
+                            lambda: (results / "rag-ui-failure.html").write_text(
+                                page.content(), encoding="utf-8"
+                            ),
+                        ),
+                    ):
+                        try:
+                            capture()
+                        except Exception:
+                            logging.exception("Could not capture RAG UI %s", name)
+                    raise
+            finally:
+                context.close()
+        finally:
+            browser.close()
+
+
+def _check_rag_ui(page, url):
+    page.goto(url, wait_until="domcontentloaded")
+    sidebar = page.get_by_test_id("stSidebar")
+    model = sidebar.get_by_role("combobox", name="Model", exact=True)
+    expect(model).to_be_enabled(timeout=60_000)
+    expect(model).to_have_value(
+        "llama-3-2-3b-instruct-cpu/meta-llama/Llama-3.2-3B-Instruct",
+        timeout=60_000,
+    )
+
+    agent = sidebar.get_by_role("radio", name="Agent-based", exact=False)
+    # Streamlit overlays the native radio input with a styled label.
+    sidebar.get_by_text("Agent-based", exact=True).click()
+    expect(agent).to_be_checked()
+
+    collections = sidebar.get_by_role(
+        "combobox", name="Select Document Collections for RAG queries", exact=True
+    )
+    collections.click()
+    for collection in ("techsupport", "hr", "legal", "sales", "procurement"):
+        expect(
+            page.get_by_role(
+                "option", name=f"{collection}-vector-db-v1-0", exact=True
+            )
+        ).to_be_visible(timeout=60_000)
+    page.get_by_role("option", name="techsupport-vector-db-v1-0", exact=True).click()
+    collections.press("Escape")
+    collection_widget = sidebar.get_by_test_id("stMultiSelect").filter(
+        has=page.get_by_role(
+            "combobox", name="Select Document Collections for RAG queries", exact=True
+        )
+    )
+    expect(collection_widget).to_contain_text("techsupport-vector-db-v1-0")
+
+    # Some UI versions enable RAG when a collection is selected; others require
+    # clicking the pill. Wait for the selection rerun before checking its state.
+    expect(page.get_by_test_id("stApp")).to_have_attribute(
+        "data-test-script-state", "notRunning", timeout=60_000
+    )
+    rag = sidebar.get_by_role("button", name="rag", exact=True)
+    expect(rag).to_be_enabled(timeout=60_000)
+    if rag.get_attribute("aria-pressed") != "true":
+        rag.click()
+    expect(rag).to_have_attribute("aria-pressed", "true", timeout=60_000)
+    expect(page.get_by_role("heading", name=re.compile("Suggested Questions"))).to_be_visible()
+    question = "How do I install CloudSync on Mac?"
+    suggestion = page.get_by_role("button", name=question, exact=True)
+    expect(suggestion).to_be_visible()
+
+    # One deadline covers cold start, generation, and the final history rerender.
+    deadline = monotonic() + 600
+
+    def remaining():
+        timeout = int((deadline - monotonic()) * 1000)
+        assert timeout > 0, "RAG response did not complete within 600 seconds"
+        return timeout
+
+    suggestion.click()
+    messages = page.get_by_test_id("stChatMessage")
+    expect(messages).to_have_count(3, timeout=remaining())
+    expect(messages.nth(1)).to_contain_text(question, timeout=remaining())
+    answer = messages.nth(2)
+    expect(page.get_by_test_id("stApp")).to_have_attribute(
+        "data-test-script-state", "notRunning", timeout=remaining()
+    )
+    # After the history rerender, tool status and the final answer are separate
+    # markdown blocks. Exclude expander labels, reasoning, and retrieved chunks.
+    answer_blocks = answer.locator(
+        '[data-testid="stMarkdownContainer"]:not([data-testid="stExpander"] *)'
+    )
+    expect(answer_blocks).to_have_count(2, timeout=remaining())
+    expect(answer_blocks.last).to_have_text(re.compile(r"\S"), timeout=remaining())
+    expect(answer_blocks.last).not_to_contain_text("▌", timeout=remaining())
+    expect(page.get_by_test_id("stException")).to_have_count(0)
+    expect(
+        page.get_by_test_id("stAlert").filter(has_text=re.compile(r"Error|❌"))
+    ).to_have_count(0)
+
+    details = answer.get_by_test_id("stExpander").filter(
+        has_text="File Search Results from 'techsupport-vector-db-v1-0'"
+    )
+    expect(details).to_be_visible(timeout=remaining())
+    details.locator("summary").click(timeout=remaining())
+    chunks = details.get_by_test_id("stJson")
+    expect(chunks).to_be_visible(timeout=remaining())
+    for field in ("source", "text"):
+        expect(chunks).to_contain_text(
+            re.compile(rf'"?{field}"?\s*:\s*"[^"\s][^"]*"'), timeout=remaining()
+        )
