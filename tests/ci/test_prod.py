@@ -135,11 +135,19 @@ def _check_rag_ui(page, url):
         "llama-3-2-3b-instruct-cpu/meta-llama/Llama-3.2-3B-Instruct",
         timeout=60_000,
     )
+    app = page.get_by_test_id("stApp")
+    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
 
     agent = sidebar.get_by_role("radio", name="Agent-based", exact=False)
     # Streamlit overlays the native radio input with a styled label.
     sidebar.get_by_text("Agent-based", exact=True).click()
     expect(agent).to_be_checked()
+    # The radio updates in the browser before Streamlit resets the session.
+    # Wait for content rendered by the new mode before changing another widget.
+    expect(sidebar.get_by_role("heading", name="Available ToolGroups", exact=True)).to_be_visible(
+        timeout=60_000
+    )
+    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
 
     collections = sidebar.get_by_role(
         "combobox", name="Select Document Collections for RAG queries", exact=True
@@ -152,7 +160,17 @@ def _check_rag_ui(page, url):
             )
         ).to_be_visible(timeout=60_000)
     page.get_by_role("option", name="techsupport-vector-db-v1-0", exact=True).click()
-    collections.press("Escape")
+    # The popup stays open during the server rerun. Let the collection callback
+    # finish before dismissing it, so an older widget state is not sent back.
+    expect(page.get_by_text("💡 Suggested Questions", exact=True)).to_be_visible(
+        timeout=60_000
+    )
+    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
+    # Dismiss the popup with a normal outside mouse click. While it is open,
+    # React Aria hides the rest of the page from role-based locators.
+    heading = sidebar.get_by_text("Configuration", exact=True).bounding_box()
+    assert heading is not None, "Configuration heading is missing"
+    page.mouse.click(heading["x"] + heading["width"] / 2, heading["y"] + heading["height"] / 2)
     collection_widget = sidebar.get_by_test_id("stMultiSelect").filter(
         has=page.get_by_role(
             "combobox", name="Select Document Collections for RAG queries", exact=True
@@ -160,17 +178,22 @@ def _check_rag_ui(page, url):
     )
     expect(collection_widget).to_contain_text("techsupport-vector-db-v1-0")
 
-    # Some UI versions enable RAG when a collection is selected; others require
-    # clicking the pill. Wait for the selection rerun before checking its state.
-    expect(page.get_by_test_id("stApp")).to_have_attribute(
-        "data-test-script-state", "notRunning", timeout=60_000
+    # Selected tags update locally too. Suggested Questions confirms the server
+    # has processed the collection and synchronized the RAG pill. An idle script
+    # flag alone can still describe the run preceding the widget change.
+    expect(page.get_by_role("heading", name=re.compile("Suggested Questions"))).to_be_visible(
+        timeout=60_000
     )
+    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
     rag = sidebar.get_by_role("button", name="rag", exact=True)
     expect(rag).to_be_enabled(timeout=60_000)
     if rag.get_attribute("aria-pressed") != "true":
         rag.click()
     expect(rag).to_have_attribute("aria-pressed", "true", timeout=60_000)
-    expect(page.get_by_role("heading", name=re.compile("Suggested Questions"))).to_be_visible()
+    expect(sidebar.get_by_test_id("stExpander").filter(
+        has_text="builtin::rag"
+    )).to_be_visible(timeout=60_000)
+    expect(collection_widget).to_contain_text("techsupport-vector-db-v1-0")
     question = "How do I install CloudSync on Mac?"
     suggestion = page.get_by_role("button", name=question, exact=True)
     expect(suggestion).to_be_visible()
