@@ -1,13 +1,85 @@
 import logging
 import re
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 import requests
 from ocp_resources.route import Route
 from playwright.sync_api import expect, sync_playwright
 from validatedpatterns_tests.interop import components, subscription
+
+
+RAG_COLLECTIONS = tuple(
+    f"{name}-vector-db-v1-0"
+    for name in ("techsupport", "hr", "legal", "sales", "procurement")
+)
+
+
+def _latest_ingestion_runs(workflows):
+    expected = {f"{name}-run" for name in RAG_COLLECTIONS}
+    latest = {}
+    for workflow in workflows:
+        metadata = workflow["metadata"]
+        run_name = metadata.get("annotations", {}).get("pipelines.kubeflow.org/run_name")
+        if run_name not in expected:
+            continue
+        order = (metadata["creationTimestamp"], metadata["name"])
+        previous = latest.get(run_name)
+        if previous is None or order > (
+            previous["metadata"]["creationTimestamp"], previous["metadata"]["name"]
+        ):
+            latest[run_name] = workflow
+    return latest
+
+
+def _wait_for_ingestion_pipelines(openshift_dyn_client, timeout=600):
+    workflows = openshift_dyn_client.resources.get(
+        api_version="argoproj.io/v1alpha1", kind="Workflow"
+    )
+    deadline = monotonic() + timeout
+    while True:
+        runs = _latest_ingestion_runs(
+            workflows.get(
+                namespace="ai-quickstart-rag", label_selector="pipeline/runid",
+                _request_timeout=30,
+            ).to_dict()["items"]
+        )
+        pending = []
+        failed = []
+        for collection in RAG_COLLECTIONS:
+            run_name = f"{collection}-run"
+            workflow = runs.get(run_name)
+            if workflow is None:
+                pending.append(f"{run_name}: not started")
+                continue
+            status = workflow.get("status", {})
+            phase = status.get("phase", "Pending")
+            detail = f"{run_name} ({workflow['metadata']['name']}): {phase}"
+            if status.get("message"):
+                detail += f" - {status['message']}"
+            if phase in ("Failed", "Error"):
+                failed.append(detail)
+            elif phase != "Succeeded":
+                pending.append(detail)
+        # Workflow phase accounts for task retries; transient failed pods do
+        # not make a still-running pipeline a terminal failure.
+        assert not failed, "Ingestion pipelines failed:\n" + "\n".join(failed)
+        if not pending:
+            return
+        remaining = deadline - monotonic()
+        assert remaining > 0, (
+            f"Ingestion pipelines did not succeed within {timeout} seconds:\n"
+            + "\n".join(pending)
+        )
+        logging.info("Waiting for ingestion pipelines:\n%s", "\n".join(pending))
+        sleep(min(5, remaining))
+
+
+@pytest.fixture
+def ingestion_pipelines_ready(openshift_dyn_client):
+    """Wait for the runs launched by the pattern, beyond Argo CD app health."""
+    _wait_for_ingestion_pipelines(openshift_dyn_client)
 
 
 def _route_url(openshift_dyn_client, namespace, name):
@@ -63,7 +135,7 @@ def test_argocd_reachable(openshift_dyn_client):
     ["VP_HUBCONFIG"],
     indirect=True,
 )
-def test_pod_status(openshift_dyn_client):
+def test_pod_status(openshift_dyn_client, ingestion_pipelines_ready):
     projects = [
         "patterns-operator",
         "vp-gitops",
@@ -79,7 +151,7 @@ def test_pod_status(openshift_dyn_client):
     ["VP_HUBCONFIG"],
     indirect=True,
 )
-def test_llm_ui(openshift_dyn_client):
+def test_llm_ui(openshift_dyn_client, ingestion_pipelines_ready):
     url = _route_url(openshift_dyn_client, "ai-quickstart-rag", "rag-quickstart")
 
     response = requests.get(url, verify=False, timeout=60)
@@ -126,6 +198,19 @@ def test_llm_ui(openshift_dyn_client):
             browser.close()
 
 
+def _dismiss_collection_dropdown(page):
+    # React Aria hides the rest of the page from role-based locators while the
+    # popup is open. Dismiss it with a normal outside mouse click.
+    heading = page.get_by_test_id("stSidebar").get_by_text(
+        "Configuration", exact=True
+    ).bounding_box()
+    assert heading is not None, "Configuration heading is missing"
+    page.mouse.click(
+        heading["x"] + heading["width"] / 2,
+        heading["y"] + heading["height"] / 2,
+    )
+
+
 def _check_rag_ui(page, url):
     page.goto(url, wait_until="domcontentloaded")
     sidebar = page.get_by_test_id("stSidebar")
@@ -153,10 +238,10 @@ def _check_rag_ui(page, url):
         "combobox", name="Select Document Collections for RAG queries", exact=True
     )
     collections.click()
-    for collection in ("techsupport", "hr", "legal", "sales", "procurement"):
+    for collection in RAG_COLLECTIONS:
         expect(
             page.get_by_role(
-                "option", name=f"{collection}-vector-db-v1-0", exact=True
+                "option", name=collection, exact=True
             )
         ).to_be_visible(timeout=60_000)
     page.get_by_role("option", name="techsupport-vector-db-v1-0", exact=True).click()
@@ -166,11 +251,7 @@ def _check_rag_ui(page, url):
         timeout=60_000
     )
     expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
-    # Dismiss the popup with a normal outside mouse click. While it is open,
-    # React Aria hides the rest of the page from role-based locators.
-    heading = sidebar.get_by_text("Configuration", exact=True).bounding_box()
-    assert heading is not None, "Configuration heading is missing"
-    page.mouse.click(heading["x"] + heading["width"] / 2, heading["y"] + heading["height"] / 2)
+    _dismiss_collection_dropdown(page)
     collection_widget = sidebar.get_by_test_id("stMultiSelect").filter(
         has=page.get_by_role(
             "combobox", name="Select Document Collections for RAG queries", exact=True
