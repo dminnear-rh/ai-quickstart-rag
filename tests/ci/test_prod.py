@@ -9,7 +9,6 @@ from ocp_resources.route import Route
 from playwright.sync_api import expect, sync_playwright
 from validatedpatterns_tests.interop import components, subscription
 
-
 RAG_COLLECTIONS = tuple(
     f"{name}-vector-db-v1-0"
     for name in ("techsupport", "hr", "legal", "sales", "procurement")
@@ -21,13 +20,16 @@ def _latest_ingestion_runs(workflows):
     latest = {}
     for workflow in workflows:
         metadata = workflow["metadata"]
-        run_name = metadata.get("annotations", {}).get("pipelines.kubeflow.org/run_name")
+        run_name = metadata.get("annotations", {}).get(
+            "pipelines.kubeflow.org/run_name"
+        )
         if run_name not in expected:
             continue
         order = (metadata["creationTimestamp"], metadata["name"])
         previous = latest.get(run_name)
         if previous is None or order > (
-            previous["metadata"]["creationTimestamp"], previous["metadata"]["name"]
+            previous["metadata"]["creationTimestamp"],
+            previous["metadata"]["name"],
         ):
             latest[run_name] = workflow
     return latest
@@ -41,7 +43,8 @@ def _wait_for_ingestion_pipelines(openshift_dyn_client, timeout=600):
     while True:
         runs = _latest_ingestion_runs(
             workflows.get(
-                namespace="ai-quickstart-rag", label_selector="pipeline/runid",
+                namespace="ai-quickstart-rag",
+                label_selector="pipeline/runid",
                 _request_timeout=30,
             ).to_dict()["items"]
         )
@@ -86,7 +89,7 @@ def _route_url(openshift_dyn_client, namespace, name):
     routes = [
         route
         for route in Route.get(
-            dyn_client=openshift_dyn_client, namespace=namespace, name=name
+            client=openshift_dyn_client, namespace=namespace, name=name
         )
     ]
 
@@ -201,9 +204,11 @@ def test_llm_ui(openshift_dyn_client, ingestion_pipelines_ready):
 def _dismiss_collection_dropdown(page):
     # React Aria hides the rest of the page from role-based locators while the
     # popup is open. Dismiss it with a normal outside mouse click.
-    heading = page.get_by_test_id("stSidebar").get_by_text(
-        "Configuration", exact=True
-    ).bounding_box()
+    heading = (
+        page.get_by_test_id("stSidebar")
+        .get_by_text("Configuration", exact=True)
+        .bounding_box()
+    )
     assert heading is not None, "Configuration heading is missing"
     page.mouse.click(
         heading["x"] + heading["width"] / 2,
@@ -221,7 +226,9 @@ def _check_rag_ui(page, url):
         timeout=60_000,
     )
     app = page.get_by_test_id("stApp")
-    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
+    expect(app).to_have_attribute(
+        "data-test-script-state", "notRunning", timeout=60_000
+    )
 
     agent = sidebar.get_by_role("radio", name="Agent-based", exact=False)
     # Streamlit overlays the native radio input with a styled label.
@@ -229,28 +236,30 @@ def _check_rag_ui(page, url):
     expect(agent).to_be_checked()
     # The radio updates in the browser before Streamlit resets the session.
     # Wait for content rendered by the new mode before changing another widget.
-    expect(sidebar.get_by_role("heading", name="Available ToolGroups", exact=True)).to_be_visible(
-        timeout=60_000
+    expect(
+        sidebar.get_by_role("heading", name="Available ToolGroups", exact=True)
+    ).to_be_visible(timeout=60_000)
+    expect(app).to_have_attribute(
+        "data-test-script-state", "notRunning", timeout=60_000
     )
-    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
 
     collections = sidebar.get_by_role(
         "combobox", name="Select Document Collections for RAG queries", exact=True
     )
     collections.click()
     for collection in RAG_COLLECTIONS:
-        expect(
-            page.get_by_role(
-                "option", name=collection, exact=True
-            )
-        ).to_be_visible(timeout=60_000)
+        expect(page.get_by_role("option", name=collection, exact=True)).to_be_visible(
+            timeout=60_000
+        )
     page.get_by_role("option", name="techsupport-vector-db-v1-0", exact=True).click()
     # The popup stays open during the server rerun. Let the collection callback
     # finish before dismissing it, so an older widget state is not sent back.
     expect(page.get_by_text("💡 Suggested Questions", exact=True)).to_be_visible(
         timeout=60_000
     )
-    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
+    expect(app).to_have_attribute(
+        "data-test-script-state", "notRunning", timeout=60_000
+    )
     _dismiss_collection_dropdown(page)
     collection_widget = sidebar.get_by_test_id("stMultiSelect").filter(
         has=page.get_by_role(
@@ -262,18 +271,20 @@ def _check_rag_ui(page, url):
     # Selected tags update locally too. Suggested Questions confirms the server
     # has processed the collection and synchronized the RAG pill. An idle script
     # flag alone can still describe the run preceding the widget change.
-    expect(page.get_by_role("heading", name=re.compile("Suggested Questions"))).to_be_visible(
-        timeout=60_000
+    expect(
+        page.get_by_role("heading", name=re.compile("Suggested Questions"))
+    ).to_be_visible(timeout=60_000)
+    expect(app).to_have_attribute(
+        "data-test-script-state", "notRunning", timeout=60_000
     )
-    expect(app).to_have_attribute("data-test-script-state", "notRunning", timeout=60_000)
     rag = sidebar.get_by_role("button", name="rag", exact=True)
     expect(rag).to_be_enabled(timeout=60_000)
     if rag.get_attribute("aria-pressed") != "true":
         rag.click()
     expect(rag).to_have_attribute("aria-pressed", "true", timeout=60_000)
-    expect(sidebar.get_by_test_id("stExpander").filter(
-        has_text="builtin::rag"
-    )).to_be_visible(timeout=60_000)
+    expect(
+        sidebar.get_by_test_id("stExpander").filter(has_text="builtin::rag")
+    ).to_be_visible(timeout=60_000)
     expect(collection_widget).to_contain_text("techsupport-vector-db-v1-0")
     question = "How do I install CloudSync on Mac?"
     suggestion = page.get_by_role("button", name=question, exact=True)

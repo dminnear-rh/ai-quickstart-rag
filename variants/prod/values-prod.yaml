@@ -10,6 +10,9 @@ clusterGroup:
     redhat-ods-operator:
         operatorGroup: true
         targetNamespaces: []
+    cert-manager-operator:
+        operatorGroup: true
+        targetNamespaces: []
     ai-quickstart-rag:
 
   sharedValueFiles:
@@ -17,6 +20,10 @@ clusterGroup:
     - /variants/prod/overrides/values-{{ $.Values.global.device }}-{{ $.Values.global.clusterPlatform }}.yaml
 
   subscriptions:
+    cert-manager:
+      name: openshift-cert-manager-operator
+      namespace: cert-manager-operator
+      channel: stable-v1
     eso:
       name: openshift-external-secrets-operator
       namespace: external-secrets-operator
@@ -27,6 +34,12 @@ clusterGroup:
       channel: stable-3.x
 
   applications:
+    cert-manager:
+      name: cert-manager
+      namespace: cert-manager-operator
+      chart: ocp-certmanager
+      chartVersion: 0.2.0
+
     vault:
       name: vault
       namespace: vault
